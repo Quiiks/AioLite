@@ -1,217 +1,253 @@
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 
 namespace AioLite;
 
 // settings window, cree quand on l'ouvre et detruite quand on la ferme
+// a gauche la liste des videos, a droite l'apercu de l'ecran + les reglages
 sealed class MainForm : Form
 {
     static readonly string[] VideoExts = [".mp4", ".mkv", ".mov", ".avi", ".webm", ".wmv", ".m4v", ".gif", ".jpg", ".jpeg", ".png", ".webp", ".bmp"];
 
     readonly App _app;
-    readonly Label _title = new() { Text = "AIO Lite", Font = Theme.Title, ForeColor = Theme.Text, AutoSize = true, BackColor = Color.Transparent };
-    readonly Label _device = new() { Font = Theme.Small, ForeColor = Theme.Muted, AutoSize = true, BackColor = Color.Transparent };
-    readonly StatusPill _status = new() { Width = 320 };
-    readonly FlatButton _pause = new() { Width = 110, Primary = true };
-    readonly ThinProgress _progress = new() { Visible = false };
-    readonly Card _libCard = new();
-    readonly Label _libTitle = new() { Text = L.T("Bibliothèque", "Library"), Font = Theme.H2, ForeColor = Theme.Text, AutoSize = true, BackColor = Color.Transparent };
-    readonly Label _libHint = new() { Text = L.T("Clique pour afficher · glisse des vidéos ici · clic droit pour retirer", "Click to play · drop videos here · right click to remove"), Font = Theme.Small, ForeColor = Theme.Muted, AutoSize = true, BackColor = Color.Transparent };
-    readonly FlatButton _add = new() { Text = L.T("+  Ajouter", "+  Add"), Width = 110 };
-    readonly FlowLayoutPanel _flow = new() { AutoScroll = true, BackColor = Theme.Panel, Padding = new Padding(0) };
-    readonly Card _setCard = new();
-    readonly Label _lBright = Lbl(L.T("Luminosité", "Brightness")), _lFit = Lbl(L.T("Cadrage", "Framing")), _lFps = Lbl(L.T("Fluidité max", "Max framerate")),
-        _lStart = Lbl(L.T("Lancer avec Windows", "Start with Windows")), _lLang = Lbl(L.T("Langue", "Language"));
-    readonly Label _brightVal = new() { Font = Theme.H2, ForeColor = Theme.Text, AutoSize = false, Width = 56, TextAlign = ContentAlignment.MiddleRight, BackColor = Color.Transparent };
-    readonly Slider _bright = new();
-    readonly Segmented _fit = new() { Items = [L.T("Ajuster", "Fit"), L.T("Remplir", "Fill")], Width = 200 };
-    readonly Segmented _fps = new() { Items = [L.T("30 i/s", "30 fps"), L.T("60 i/s", "60 fps")], Width = 200 };
-    readonly Segmented _lang = new() { Items = ["Français", "English"], Width = 200 };
-    readonly Toggle _start = new();
-    readonly Label _usage = new() { Font = Theme.Small, ForeColor = Theme.Muted, AutoSize = true, BackColor = Color.Transparent };
+    readonly Panel _side = new();
+    readonly SearchBox _search = new();
+    readonly PlainButton _add = new() { Text = L.T("&Ajouter", "&Add") };
+    readonly VideoList _list = new() { AllowDrop = true };
+    readonly PlainButton _options = new() { Text = "&Options" };
+    readonly Label _usage = Lbl("", Theme.Small, true);
+    readonly Preview _preview = new();
+    readonly Label _name = Lbl("", Theme.Name), _status = Lbl("", Theme.Body, true);
+    readonly PlainButton _pause = new() { Text = "Pause" };
+    readonly Label _lBright = Lbl("", Theme.Small, true), _lFit = Lbl(L.T("Cadrage", "Framing"), Theme.Small, true), _lFps = Lbl(L.T("Images/s max", "Max fps"), Theme.Small, true);
+    readonly Slider _bright = new() { AccessibleName = L.T("Luminosité", "Brightness") };
+    readonly Segments _fit = new() { Items = [L.T("Ajuster", "Fit"), L.T("Remplir", "Fill")], AccessibleName = L.T("Cadrage", "Framing") };
+    readonly Segments _fps = new() { Items = ["30", "60"], AccessibleName = L.T("Images par seconde max", "Max frames per second") };
     readonly System.Windows.Forms.Timer _usageTimer = new() { Interval = 1000 };
     TimeSpan _lastCpu; long _lastTick;
+    bool _closed;
 
-    static Label Lbl(string t) => new() { Text = t, Font = Theme.Body, ForeColor = Theme.Muted, AutoSize = true, BackColor = Color.Transparent };
+    static Label Lbl(string t, Font f, bool dim = false) => new()
+    {
+        Text = t, Font = f, ForeColor = dim ? Theme.Dim : Theme.Text, AutoSize = false, AutoEllipsis = true,
+        TextAlign = ContentAlignment.MiddleLeft, UseMnemonic = false,
+    };
+    int S(int v) => LogicalToDeviceUnits(v);
 
     public MainForm(App app)
     {
         _app = app;
         Text = "AIO Lite";
         Icon = App.AppIcon;
-        BackColor = Theme.Bg;
         ForeColor = Theme.Text;
         Font = Theme.Body;
         StartPosition = FormStartPosition.CenterScreen;
-        AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(940, 680);
-        MinimumSize = new Size(780, 600);
+        AutoScaleMode = AutoScaleMode.None; // on scale nous meme avec S()
+        ClientSize = new Size(S(1120), S(620));
+        MinimumSize = new Size(S(860), S(500));
         DoubleBuffered = true;
+        ResizeRedraw = true;
         AllowDrop = true;
 
-        Controls.AddRange([_title, _device, _status, _pause, _usage, _progress, _libCard, _setCard]);
-        _libCard.Controls.AddRange([_libTitle, _libHint, _add, _flow]);
-        _setCard.Controls.AddRange([_lBright, _bright, _brightVal, _lFit, _fit, _lFps, _fps, _lStart, _start, _lLang, _lang]);
+        _side.Controls.AddRange([_search, _add, _list, _options, _usage]);
+        Controls.AddRange([_side, _preview, _name, _status, _pause, _lBright, _bright, _lFit, _fit, _lFps, _fps]);
+        _usage.TextAlign = ContentAlignment.MiddleRight;
+        _options.Quiet = true;
 
         _bright.Value = app.Settings.Brightness;
-        _brightVal.Text = _bright.Value + " %";
-        _bright.Min = 5;
-        _bright.ValueChanged += (_, _) => _brightVal.Text = _bright.Value + " %";
-        _bright.Committed += (_, _) => _app.SetBrightness(_bright.Value);
+        ShowBrightness();
+        _bright.ValueChanged += ShowBrightness;
+        _bright.Committed += () => _app.SetBrightness(_bright.Value);
         _fit.Selected = app.Settings.Fill ? 1 : 0;
-        _fit.Changed += (_, _) => _app.SetFill(_fit.Selected == 1);
+        _fit.Picked += () => _app.SetFill(_fit.Selected == 1);
         _fps.Selected = app.Settings.MaxFps >= 60 ? 1 : 0;
-        _fps.Changed += (_, _) => _app.SetMaxFps(_fps.Selected == 1 ? 60 : 30);
-        _start.On = AutoStart.Enabled;
-        _start.Changed += (_, _) =>
-        {
-            AutoStart.Enabled = _start.On;
-            _app.Settings.WantAutoStart = _start.On;
-            _app.Settings.Save();
-        };
-        _lang.Selected = L.En ? 1 : 0;
-        // BeginInvoke parce que la fenetre se ferme pendant le click sinon
-        _lang.Changed += (_, _) => BeginInvoke(() => _app.SetLanguage(_lang.Selected == 1 ? "en" : "fr"));
+        _fps.Picked += () => _app.SetMaxFps(_fps.Selected == 1 ? 60 : 30);
         _pause.Click += (_, _) => _app.TogglePause();
         _add.Click += (_, _) => AddViaDialog();
+        _options.Click += (_, _) => ShowOptions();
+        _search.Box.TextChanged += (_, _) => BuildLibrary();
 
-        DragEnter += (_, e) => e.Effect = e.Data?.GetDataPresent(DataFormats.FileDrop) == true ? DragDropEffects.Copy : DragDropEffects.None;
-        DragDrop += (_, e) => { if (e.Data?.GetData(DataFormats.FileDrop) is string[] files) AddFiles(files); };
+        _list.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left && _list.ItemAt(e.Location) >= 0) Play(_list.Picked); };
+        _list.MouseUp += (_, e) =>
+        {
+            int i = _list.ItemAt(e.Location);
+            if (e.Button != MouseButtons.Right || i < 0) return;
+            _list.SelectedIndex = i;
+            ShowItemMenu((LibraryItem)_list.Items[i], e.Location);
+        };
+        _list.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Delete) Remove(_list.Picked);
+            else if (e.KeyCode == Keys.Enter) Play(_list.Picked);
+        };
+
+        foreach (var c in new Control[] { this, _list })
+        {
+            c.DragEnter += (_, e) => e.Effect = e.Data?.GetDataPresent(DataFormats.FileDrop) == true ? DragDropEffects.Copy : DragDropEffects.None;
+            c.DragDrop += (_, e) => { if (e.Data?.GetData(DataFormats.FileDrop) is string[] files) AddFiles(files); };
+        }
 
         _app.StateChanged += RefreshState;
         _usageTimer.Tick += (_, _) => UpdateUsage();
         _usageTimer.Start();
 
         BuildLibrary();
-        RefreshState();
         UpdateUsage();
+        RefreshState();
+        ApplyColors();
     }
 
-    protected override void OnHandleCreated(EventArgs e)
+    void ShowBrightness() => _lBright.Text = L.T("Luminosité", "Brightness") + $"  {_bright.Value} %";
+
+    // le fond prend un tout petit peu la couleur de la video
+    void ApplyColors()
     {
-        base.OnHandleCreated(e);
-        Theme.DarkTitleBar(Handle);
+        BackColor = Theme.Back;
+        _side.BackColor = _list.BackColor = Theme.Side;
+        _search.Recolor();
+        if (IsHandleCreated) Theme.TitleBar(Handle);
+        Invalidate(true);
     }
 
-    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] static extern int SetWindowTheme(IntPtr h, string app, string? id);
-
-    protected override void OnLoad(EventArgs e)
-    {
-        base.OnLoad(e);
-        SetWindowTheme(_flow.Handle, "DarkMode_Explorer", null); // dark scrollbar sinon elle est blanche c moche
-        DoLayout();
-    }
-
+    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Theme.TitleBar(Handle); }
+    protected override void OnLoad(EventArgs e) { base.OnLoad(e); DoLayout(); ActiveControl = _list; }
     protected override void OnResize(EventArgs e) { base.OnResize(e); DoLayout(); }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys key)
+    {
+        if (key == (Keys.Control | Keys.F)) { _search.Box.Focus(); return true; }
+        if (key == Keys.Escape && _search.Box.Focused) { _search.Box.Text = ""; _list.Focus(); return true; }
+        return base.ProcessCmdKey(ref msg, key);
+    }
 
     void DoLayout()
     {
-        int W = ClientSize.Width, H = ClientSize.Height, m = 24;
-        _title.Location = new Point(m + 2, 18);
-        _device.Location = new Point(m + 4, 54);
-        _pause.Location = new Point(W - m - _pause.Width, 24);
-        _status.Location = new Point(_pause.Left - 12 - _status.Width, 24);
-        _usage.Location = new Point(W - m - _usage.PreferredWidth, 62);
-        _progress.SetBounds(m, 82, W - 2 * m, 4);
+        int W = ClientSize.Width, H = ClientSize.Height;
+        if (W == 0 || H == 0) return;
 
-        int setH = 168;
-        _setCard.SetBounds(m, H - m - setH, W - 2 * m, setH);
-        _libCard.SetBounds(m, 96, W - 2 * m, _setCard.Top - 96 - 16);
+        // liste
+        int sw = S(288), p = S(16), foot = S(48);
+        _side.SetBounds(0, 0, sw, H);
+        _add.SetBounds(sw - p - S(76), p, S(76), S(32));
+        _search.SetBounds(p, p, _add.Left - S(8) - p, S(32));
+        _list.SetBounds(0, S(64), sw, H - S(64) - foot);
+        _options.SetBounds(S(8), H - foot + S(8), S(84), S(32));
+        _usage.SetBounds(sw - p - S(170), H - foot + S(8), S(170), S(32));
 
-        // library
-        int cw = _libCard.Width;
-        _libTitle.Location = new Point(20, 18);
-        _libHint.Location = new Point(20, 44);
-        _add.Location = new Point(cw - 20 - _add.Width, 18);
-        _flow.SetBounds(16, 72, cw - 24, _libCard.Height - 84);
-        LayoutTiles();
+        // apercu 20:9 comme l'ecran, le plus grand possible
+        int m = S(32), x = sw + m;
+        int under = S(18) + S(54) + S(22) + S(60) + m;
+        int pw = Math.Min(W - x - m, Math.Max(S(200), (H - m - under) * 20 / 9));
+        int ph = pw * 9 / 20;
+        int blockW = Math.Max(pw, Math.Min(W - x - m, S(500)));
+        // au milieu si il reste de la place
+        x += (W - x - m - blockW) / 2;
+        int y = m + Math.Max(0, H - m - under - ph) / 2;
+        _preview.SetBounds(x, y, pw, ph);
 
-        // settings en 2 colonnes
-        int sw = _setCard.Width, col = sw / 2;
-        _lBright.Location = new Point(22, 26);
-        _brightVal.SetBounds(sw - 22 - 56, 20, 56, 30);
-        _bright.SetBounds(160, 23, _brightVal.Left - 170, 26);
-        _lFit.Location = new Point(22, 78);
-        _fit.Location = new Point(160, 72);
-        _lFps.Location = new Point(col + 10, 78);
-        _fps.Location = new Point(sw - 22 - _fps.Width, 72);
-        _lStart.Location = new Point(22, 124);
-        _start.Location = new Point(160, 122);
-        _lLang.Location = new Point(col + 10, 124);
-        _lang.Location = new Point(sw - 22 - _lang.Width, 118);
-    }
+        // nom + statut, pause a droite
+        y += ph + S(18);
+        int right = x + blockW;
+        _pause.SetBounds(right - S(112), y + S(9), S(112), S(36));
+        _name.SetBounds(x - S(5), y, _pause.Left - x - S(12), S(32));
+        _status.SetBounds(x - S(3), y + S(32), _pause.Left - x - S(12), S(22));
 
-    // resize les vignettes pour que ca rentre (sinon y'avait une scrollbar horizontale)
-    void LayoutTiles()
-    {
-        const int gap = 12, minW = 190;
-        int avail = _flow.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - 4;
-        if (avail <= 0) return;
-        int cols = Math.Max(1, (avail + gap) / (minW + gap));
-        int w = (avail + gap) / cols - gap;
-        _flow.SuspendLayout();
-        foreach (Control c in _flow.Controls) c.Size = new Size(w, 128);
-        _flow.ResumeLayout();
+        // les 3 reglages sur une bande
+        y += S(54) + S(22);
+        int gap = S(28), fitW = S(168), fpsW = S(112);
+        int bw = blockW - fitW - fpsW - 2 * gap;
+        _lBright.SetBounds(x - S(3), y, bw, S(20));
+        _bright.SetBounds(x - S(1), y + S(26), bw, S(32));
+        _lFit.SetBounds(x + bw + gap - S(3), y, fitW, S(20));
+        _fit.SetBounds(x + bw + gap, y + S(26), fitW, S(32));
+        _lFps.SetBounds(right - fpsW - S(3), y, fpsW + S(3), S(20));
+        _fps.SetBounds(right - fpsW, y + S(26), fpsW, S(32));
     }
 
     void BuildLibrary()
     {
-        _flow.SuspendLayout();
-        foreach (Control c in _flow.Controls) c.Dispose();
-        _flow.Controls.Clear();
+        var find = _search.Box.Text.Trim();
+        _list.BeginUpdate();
+        _list.Items.Clear();
         foreach (var item in _app.Settings.Library)
         {
-            var tile = new VideoTile(item) { Selected = PathEq(item.Path, _app.Settings.Current) };
-            tile.MouseClick += (_, e) =>
-            {
-                if (e.Button == MouseButtons.Left) Select(item);
-                else if (e.Button == MouseButtons.Right) ShowTileMenu(tile, e.Location);
-            };
-            _flow.Controls.Add(tile);
-            _ = LoadThumbAsync(tile);
+            if (find != "" && !item.Name.Contains(find, StringComparison.OrdinalIgnoreCase)) continue;
+            _list.Items.Add(item);
+            if (PathEq(item.Path, _app.Settings.Current)) _list.SelectedItem = item;
+            if (!_list.HasThumb(item)) _ = LoadThumbAsync(item);
         }
-        _flow.ResumeLayout();
-        LayoutTiles();
+        _list.EndUpdate();
+        int n = _app.Settings.Library.Count;
+        _search.Box.PlaceholderText = L.T($"Rechercher ({n})", $"Search ({n})");
+        _list.EmptyText = find != "" ? L.T("Aucun résultat", "No results") : L.T("Glisse des vidéos ici", "Drop videos here");
+        _list.Invalidate();
     }
 
-    async Task LoadThumbAsync(VideoTile tile)
+    async Task LoadThumbAsync(LibraryItem item)
     {
-        var item = tile.Item;
         if (item.Thumb == null || !File.Exists(item.Thumb))
         {
             item.Thumb = await Task.Run(() => Encoder.ThumbnailAsync(item.Path));
             if (item.Thumb != null) _app.Settings.Save();
         }
-        if (item.Thumb == null || tile.IsDisposed) return;
+        if (item.Thumb == null || _closed) return;
         try
         {
             var bytes = await File.ReadAllBytesAsync(item.Thumb);
-            if (!tile.IsDisposed) tile.Thumb = Image.FromStream(new MemoryStream(bytes));
+            if (_closed) return;
+            _list.SetThumb(item, Image.FromStream(new MemoryStream(bytes)));
+            if (PathEq(item.Path, _app.Settings.Current)) RefreshState();
         }
         catch { }
     }
 
-    void ShowTileMenu(VideoTile tile, Point p)
+    void ShowItemMenu(LibraryItem item, Point p)
     {
-        var menu = new ContextMenuStrip { Renderer = new DarkMenuRenderer(), ShowImageMargin = false };
-        menu.Items.Add(L.T("Afficher", "Play"), null, (_, _) => Select(tile.Item));
+        var menu = new ContextMenuStrip { Renderer = new MenuLook(), Font = Theme.Body, ShowImageMargin = false };
+        menu.Items.Add(L.T("Afficher", "Play"), null, (_, _) => Play(item));
         menu.Items.Add(L.T("Ouvrir l'emplacement", "Open file location"), null, (_, _) =>
-            Process.Start("explorer.exe", $"/select,\"{tile.Item.Path}\""));
-        menu.Items.Add(L.T("Retirer de la liste", "Remove from list"), null, (_, _) =>
-        {
-            _app.Settings.Library.Remove(tile.Item);
-            _app.Settings.Save();
-            _flow.Controls.Remove(tile);
-            tile.Dispose();
-        });
+            Process.Start("explorer.exe", $"/select,\"{item.Path}\""));
+        menu.Items.Add(L.T("Retirer de la liste", "Remove from list"), null, (_, _) => Remove(item));
         menu.Closed += (_, _) => BeginInvoke(menu.Dispose);
-        menu.Show(tile, p);
+        menu.Show(_list, p);
     }
 
-    void Select(LibraryItem item)
+    // ce qu'on change presque jamais
+    void ShowOptions()
     {
-        foreach (VideoTile t in _flow.Controls) t.Selected = t.Item == item;
+        var menu = new ContextMenuStrip { Renderer = new MenuLook(), Font = Theme.Body };
+        menu.Items.Add(new ToolStripMenuItem(L.T("Lancer avec Windows", "Start with Windows"), null, (_, _) =>
+        {
+            bool on = !AutoStart.Enabled;
+            AutoStart.Enabled = on;
+            _app.Settings.WantAutoStart = on;
+            _app.Settings.Save();
+        }) { Checked = AutoStart.Enabled });
+        menu.Items.Add(new ToolStripSeparator());
+        // BeginInvoke parce que la fenetre se ferme pendant le click sinon
+        menu.Items.Add(new ToolStripMenuItem("Français", null, (_, _) => BeginInvoke(() => _app.SetLanguage("fr"))) { Checked = !L.En });
+        menu.Items.Add(new ToolStripMenuItem("English", null, (_, _) => BeginInvoke(() => _app.SetLanguage("en"))) { Checked = L.En });
+        menu.Items.Add(new ToolStripSeparator());
+        var i = _app.Player.Info;
+        menu.Items.Add(new ToolStripMenuItem(i == null ? L.T("Aucun écran connecté", "No screen connected")
+            : L.T("Écran ", "Screen ") + $"{i.Width} × {i.Height}, firmware {i.Version}") { Enabled = false });
+        menu.Closed += (_, _) => { if (IsHandleCreated) BeginInvoke(menu.Dispose); };
+        menu.Show(_options, new Point(0, 0), ToolStripDropDownDirection.AboveRight);
+    }
+
+    void Play(LibraryItem? item)
+    {
+        if (item == null || PathEq(item.Path, _app.Settings.Current)) return; // deja affichee
         _app.SelectVideo(item.Path);
+        RefreshState();
+    }
+
+    // retire juste de la liste, le fichier est pas supprime
+    void Remove(LibraryItem? item)
+    {
+        if (item == null) return;
+        _app.Settings.Library.Remove(item);
+        _app.Settings.Save();
+        BuildLibrary();
     }
 
     void AddViaDialog()
@@ -238,37 +274,32 @@ sealed class MainForm : Form
             _app.Settings.Library.Add(last);
         }
         _app.Settings.Save();
+        if (last != null) _app.SelectVideo(last.Path);
+        _search.Box.Text = "";
         BuildLibrary();
-        if (last != null) Select(last);
+        RefreshState();
     }
 
     void RefreshState()
     {
-        if (IsDisposed) return;
+        if (_closed || IsDisposed) return;
         var p = _app.Player;
-        var info = p.Info;
-        _device.Text = info == null
-            ? L.T("Aucun écran connecté", "No screen connected")
-            : $"{info.Model}  ·  {info.Width}×{info.Height}  ·  firmware {info.Version}";
-        var fpsUnit = L.T("i/s", "fps");
-        _status.Text = p.StatusText + (p.State == PlayerState.Playing
-            ? (p.Fps > 0 ? $"  ·  {p.Fps:0} / {p.SourceFps:0.##} {fpsUnit}" : $"  ·  {p.SourceFps:0.##} {fpsUnit}")
-            : "");
-        _status.Dot = p.State switch
-        {
-            PlayerState.Playing => Theme.Green,
-            PlayerState.Preparing or PlayerState.Paused => Theme.Orange,
-            PlayerState.Error => Theme.Red,
-            _ => Theme.Muted,
-        };
-        _status.Invalidate();
-        _pause.Text = _app.Settings.Paused ? L.T("▶  Reprendre", "▶  Resume") : "❚❚  Pause";
-        _progress.Visible = _app.PrepareProgress >= 0;
-        if (_app.PrepareProgress >= 0)
-        {
-            _progress.Value = _app.PrepareProgress;
-            _status.Text = L.T($"Préparation… {_app.PrepareProgress:P0} (une seule fois)", $"Preparing… {_app.PrepareProgress:P0} (only once)");
-        }
+        var cur = _app.Settings.Current;
+        bool preparing = _app.PrepareProgress >= 0;
+        _list.Current = cur;
+        _name.Text = _app.Settings.Library.FirstOrDefault(l => PathEq(l.Path, cur))?.Name ?? Path.GetFileNameWithoutExtension(cur) ?? "";
+        _status.Text = preparing ? L.T($"Préparation de la vidéo, {_app.PrepareProgress * 100:0} %", $"Preparing the video, {_app.PrepareProgress * 100:0} %")
+            : p.State == PlayerState.Playing ? L.T("Lecture, ", "Playing, ") + $"{(p.Fps > 0 ? p.Fps : p.SourceFps):0} {L.T("images/s", "fps")}"
+            : p.StatusText;
+        _pause.Text = _app.Settings.Paused ? L.T("Reprendre", "Resume") : "Pause";
+
+        var thumb = _list.Thumb(cur);
+        if (thumb != null && Theme.TakeAccent(thumb)) ApplyColors();
+        _preview.Poster = thumb;
+        _preview.Progress = preparing ? _app.PrepareProgress : -1;
+        if (p.Info != null) _preview.Angle = p.Info.Angle;
+        _preview.Show(preparing || !PathEq(p.ClipSource, cur) ? null : p.Clip, !_app.Settings.Paused);
+        _preview.Invalidate();
     }
 
     void UpdateUsage()
@@ -280,17 +311,17 @@ sealed class MainForm : Form
         if (_lastTick != 0)
         {
             double pct = (cpu - _lastCpu).TotalMilliseconds / Math.Max(1, now - _lastTick) / Environment.ProcessorCount * 100;
-            cpuTxt = $"CPU {pct:0.0} %   ·   ";
+            cpuTxt = $"CPU {pct:0.0} %    ";
         }
         _lastCpu = cpu; _lastTick = now;
         _usage.Text = $"{cpuTxt}RAM {proc.PrivateMemorySize64 / 1048576.0:0} {L.T("Mo", "MB")}";
-        _usage.Left = ClientSize.Width - 24 - _usage.PreferredWidth;
     }
 
     static bool PathEq(string? a, string? b) => a != null && b != null && string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        _closed = true;
         _app.StateChanged -= RefreshState;
         _usageTimer.Dispose();
         base.OnFormClosed(e);

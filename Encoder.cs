@@ -10,6 +10,8 @@ namespace AioLite;
 // format: "AIO1" + fps*1000 (int) + les paquets a la suite
 public static class Encoder
 {
+    const int MaxJpeg = 200 * 1024; // limite de l'app d'origine pour cet ecran
+
     static readonly string CacheDir = Path.Combine(Paths.Data, "cache");
     static readonly string ThumbDir = Path.Combine(Paths.Data, "thumbs");
 
@@ -48,7 +50,7 @@ public static class Encoder
     {
         var fi = new FileInfo(source);
         var (w, h, rot) = Geometry(info);
-        var key = $"{fi.FullName}|{fi.Length}|{fi.LastWriteTimeUtc.Ticks}|{w}x{h}{rot}|{fill}|{maxFps}|b{brightness}|q3std";
+        var key = $"{fi.FullName}|{fi.Length}|{fi.LastWriteTimeUtc.Ticks}|{w}x{h}{rot}|{fill}|{maxFps}|b{brightness}|jpg100b";
         var hash = Convert.ToHexString(SHA1.HashData(Encoding.UTF8.GetBytes(key)))[..16];
         return Path.Combine(CacheDir, hash + ".aio");
     }
@@ -68,7 +70,7 @@ public static class Encoder
         var fit = fill
             ? $"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}"
             : $"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:-1:-1:black";
-        var vf = $"fps={fps.ToString(CultureInfo.InvariantCulture)},{fit},setsar=1{rot},format=yuvj420p";
+        var vf = $"fps={fps.ToString(CultureInfo.InvariantCulture)},{fit},setsar=1{rot},scale=out_color_matrix=bt601:out_range=full,format=yuvj420p";
         // the screen ignores brightness in live mode so we darken the video itself
         // en gros on multiplie Y par k et on rapproche u/v de 128
         if (brightness < 100)
@@ -81,11 +83,8 @@ public static class Encoder
         {
             RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true,
         };
-        // -huffman default = tables standard du jpeg (comme chrome / l'app d'origine)
-        // les tables "optimal" de ffmpeg font planter le decodeur de l'ecran de temps en temps
-        // -bitexact = pas de commentaire "Lavc" dans chaque image
-        foreach (var a in new[] { "-v", "error", "-i", source, "-an", "-sn", "-dn", "-vf", vf, "-q:v", "3",
-                     "-huffman", "default", "-flags", "+bitexact", "-fflags", "+bitexact", "-f", "mjpeg", "pipe:1" })
+        // ffmpeg sort les images brutes (yuv), c'est Jpeg.cs qui compresse
+        foreach (var a in new[] { "-v", "error", "-i", source, "-an", "-sn", "-dn", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "yuvj420p", "pipe:1" })
             psi.ArgumentList.Add(a);
 
         var tmp = cache + ".tmp";
@@ -103,20 +102,51 @@ public static class Encoder
                 BitConverter.TryWriteBytes(hdr.AsSpan(4), (int)Math.Round(fps * 1000));
                 await outFile.WriteAsync(hdr, ct);
 
+                // plusieurs images en meme temps, sinon c'est long
+                int n = Math.Clamp(Environment.ProcessorCount / 2, 1, 8);
+                int frameSize = w * h * 3 / 2; // w et h sont pairs (voir Geometry)
+                var raw = new byte[n][];
+                var jpg = new Jpeg[n];
+                // transpose echange largeur et hauteur
+                bool swap = rot.Contains("transpose");
+                for (int i = 0; i < n; i++) { raw[i] = new byte[frameSize]; jpg[i] = swap ? new Jpeg(h, w) : new Jpeg(w, h); }
+
+                int quality = 100; // comme l'app d'origine: 100 et on baisse si c'est trop gros (ca remonte pas)
                 var head = new byte[4];
                 var tail = new byte[2];
-                await foreach (var jpeg in SplitJpegs(proc.StandardOutput.BaseStream, ct))
+                var used = new int[n];
+                bool end = false;
+                while (!end)
                 {
-                    // on ecrit le paquet direct, pas de new byte[] a chaque frame (ram)
-                    BitConverter.TryWriteBytes(head, jpeg.Length);
-                    int sum = head[0] + head[1] + head[2] + head[3];
-                    foreach (var b in jpeg.Span) sum += b;
-                    tail[0] = (byte)sum; tail[1] = (byte)(sum >> 8);
-                    await outFile.WriteAsync(head, ct);
-                    await outFile.WriteAsync(jpeg, ct);
-                    await outFile.WriteAsync(tail, ct);
-                    frames++;
-                    if (expected > 0 && frames % 10 == 0) progress?.Report(Math.Min(0.99, frames / expected));
+                    int got = 0;
+                    while (got < n)
+                    {
+                        if (await proc.StandardOutput.BaseStream.ReadAtLeastAsync(raw[got], frameSize, false, ct) < frameSize) { end = true; break; }
+                        got++;
+                    }
+                    if (got == 0) break;
+                    int q = quality;
+                    Parallel.For(0, got, i =>
+                    {
+                        int qi = q;
+                        while (jpg[i].Encode(raw[i], qi) > MaxJpeg && qi > 10) qi -= 2;
+                        used[i] = qi;
+                    });
+                    for (int i = 0; i < got; i++)
+                    {
+                        quality = Math.Min(quality, used[i]);
+                        // paquet = taille + jpeg + checksum
+                        var jpeg = jpg[i].Data;
+                        BitConverter.TryWriteBytes(head, jpeg.Length);
+                        int sum = head[0] + head[1] + head[2] + head[3];
+                        foreach (var b in jpeg.Span) sum += b;
+                        tail[0] = (byte)sum; tail[1] = (byte)(sum >> 8);
+                        await outFile.WriteAsync(head, ct);
+                        await outFile.WriteAsync(jpeg, ct);
+                        await outFile.WriteAsync(tail, ct);
+                        frames++;
+                    }
+                    if (expected > 0) progress?.Report(Math.Min(0.99, frames / expected));
                 }
             }
             await proc.WaitForExitAsync(ct);
@@ -130,34 +160,6 @@ public static class Encoder
             try { if (!proc.HasExited) proc.Kill(); } catch { }
             try { File.Delete(tmp); } catch { }
             throw;
-        }
-    }
-
-    // split the mjpeg stream from ffmpeg into jpegs (FFD8 = debut, FFD9 = fin)
-    // attention le buffer est reutilise, faut ecrire la frame avant la suivante
-    static async IAsyncEnumerable<ReadOnlyMemory<byte>> SplitJpegs(Stream s, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
-    {
-        var buf = new byte[1 << 16];
-        var cur = new MemoryStream(256 * 1024);
-        byte prev = 0;
-        bool inImage = false;
-        int n;
-        while ((n = await s.ReadAsync(buf, ct)) > 0)
-        {
-            for (int i = 0; i < n; i++)
-            {
-                byte b = buf[i];
-                if (!inImage)
-                {
-                    if (prev == 0xFF && b == 0xD8) { inImage = true; cur.SetLength(0); cur.WriteByte(0xFF); cur.WriteByte(0xD8); }
-                }
-                else
-                {
-                    cur.WriteByte(b);
-                    if (prev == 0xFF && b == 0xD9) { inImage = false; yield return cur.GetBuffer().AsMemory(0, (int)cur.Length); b = 0; }
-                }
-                prev = b;
-            }
         }
     }
 

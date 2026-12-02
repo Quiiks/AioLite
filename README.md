@@ -28,17 +28,16 @@ Made because the official app was eating ~10% of my CPU just to loop a video �
 
 I have a **[Lovingcool SC70 360](https://www.alibaba.com/product-detail/LOVINGCOOL-SC70-ARGB-Gaming-Cooler-Built_1601851951096.html)** AIO with a 6.67" screen on the pump. It's cool, but the official software (LOVINGCOOL MONITOR) is a huge Electron app.
 To show a video it renders a hidden web page, screenshots it up to 60 times per second, re-encodes every frame to JPEG and sends it over USB.
-Result on my PC: **~10% CPU and hundreds of MB of RAM**, all the time, just for a looping video.
+Result on my PC: **~10% CPU**, all the time, just for a looping video.
 
 So I made my own. It does one thing: put your video on the screen, and stay out of the way.
 
 | | Official app | AIO Lite |
 |---|---|---|
-| CPU while playing | ~10% | **~0.2% (30 fps) / ~0.4% (60 fps)** |
-| RAM in background | 300+ MB | **~20 MB** |
-| Install size | ~400 MB | **~500 KB** |
+| CPU while playing | ~10% | **~0.2%** |
+| RAM in background | not measured | **~20-25 MB** |
 
-*(measured on my PC, Ryzen 7 5800X / 16 threads, window closed, see [my setup](#my-pc))*
+*(AIO Lite measured on my PC with a 30 fps video, Ryzen 7 5800X / 16 threads, window closed, see [my setup](#my-pc). The ~10% for the official app is what I saw in Task Manager.)*
 
 ## 🧩 Compatibility
 
@@ -47,7 +46,7 @@ So I made my own. It does one thing: put your video on the screen, and stay out 
 | | |
 |---|---|
 | Cooler | [Lovingcool SC70 360](https://www.alibaba.com/product-detail/LOVINGCOOL-SC70-ARGB-Gaming-Cooler-Built_1601851951096.html) |
-| Screen | 6.67" AMOLED, 2400×1080, mounted at 90° |
+| Screen | 6.67", 2400×1080, mounted at 90° |
 | Model reported by the screen | `D215-NOR-JD9365-6.67inch-hor` |
 | Firmware | `4.0` |
 | USB ID | `VID 33C3` / `PID 7791` (shows up as a COM port) |
@@ -91,21 +90,23 @@ If you try it on something else, **please open an issue** and tell me if it work
 ## Features
 
 - plays videos, gifs and images on the screen (mp4, mkv, mov, webm, gif, png, jpg...)
-- a library with thumbnails, you can just drag & drop files in it
+- a library with thumbnails and a search box, you can just drag & drop files in it
+- a live preview of what the screen shows
 - on first launch it grabs the videos from your Lovingcool themes so you don't have to re-add them
-- brightness, fit / fill mode, up to 60 fps (only if the video itself is 60 fps)
+- brightness, fit / fill mode, max 30 or 60 fps
 - starts with Windows by itself (first launch) and stays in the tray
 - replaces the official app: it force closes LOVINGCOOL MONITOR if it's running and offers to uninstall it for you (your videos are copied first)
 - reconnects by itself if you unplug the screen or after sleep
 - the window is only created when you open it, so it doesn't use RAM when it's closed
 - english and french (uses your Windows language by default)
+- light or dark, like your Windows theme
 
 ## 🧠 How it works
 
 The trick is simple: **do the heavy work once, not every frame.**
 
-1. When you pick a video, `ffmpeg` converts it **one time** into a cache file (`.aio`) that already contains every frame as a JPEG packet, rotated and sized for the screen.
-2. After that, playing is just: read packet from file → write to serial port → wait until next frame. No decoding, no rendering, no browser.
+1. When you pick a video, it gets converted **one time** into a cache file (`.aio`) that already contains every frame as a JPEG packet, rotated and sized for the screen. `ffmpeg` decodes and resizes, a small JPEG encoder in the app (`Jpeg.cs`) compresses.
+2. After that, playing is just: read packet from file → write to serial port → wait. No decoding, no rendering, no browser. Like the official app, the last frame is sent again 60 times per second, even if the video is 30 fps.
 3. Brightness is baked in during conversion, because the screen ignores the hardware brightness command in live mode (found that out the hard way).
 
 ```
@@ -137,7 +138,7 @@ I figured this out by reading the official app's code. The screen is a USB seria
 len (u32 LE) | JPEG bytes | checksum (u16 LE, sum of len + JPEG)
 ```
 
-On the 6.67" screen (native 2400×1080, mounted at 90°) the frames are sent as **540×1200 portrait JPEGs** (half res, same as the official app).
+On the 6.67" screen (native 2400×1080, mounted at 90°) the frames are sent as **540×1200 portrait JPEGs** (half res, same as the official app), quality 100 and at most 200 KB each, like the official app does for this screen. That is about 8.5 MB/s on the USB link.
 
 ## 📦 Install
 
@@ -155,9 +156,9 @@ Or by hand:
 
 1. Grab `AioLite-win-x64.zip` from the [latest release](../../releases/latest)
 2. Unzip it wherever you want (I use `%LOCALAPPDATA%\Programs\AioLite`)
-3. Run `AioLite.exe`, it goes in the system tray. Turn on "Start with Windows" in the settings if you want it at startup
+3. Run `AioLite.exe`, it goes in the system tray. "Start with Windows" is in the *Options* menu, bottom left of the window
 
-> The UI is in English or French 🥖 (it follows your Windows language, you can change it in the settings).
+> The UI is in English or French 🥖 (it follows your Windows language, you can change it in the *Options* menu).
 
 ### Requirements
 
@@ -185,8 +186,9 @@ Then run `publish\AioLite.exe`.
 
 - **Left click** the tray icon → open the window
 - **Right click** the tray icon → pause / quit
-- **Click** a video in the library → it plays on the screen (first time takes a few seconds to convert)
-- **Right click** a video → remove it / open its folder
+- **Click** a video in the library (or Enter) → it plays on the screen (first time takes a few seconds to convert)
+- **Right click** a video → remove it / open its folder (Del removes it from the list, the file stays)
+- **Ctrl+F** → search
 - Change brightness, Fit/Fill or max fps → the video gets re-converted once, then it's instant next time
 
 Settings and cache are stored in `%LOCALAPPDATA%\AioLite` (cache is capped at 2 GB, oldest files get deleted).
@@ -206,11 +208,12 @@ AioLite/
 ├── Program.cs    # entry point, single instance, debug flags
 ├── App.cs        # tray icon, settings, glue between everything
 ├── Device.cs     # serial protocol (find port, commands, packets)
-├── Encoder.cs    # ffmpeg conversion to .aio cache + thumbnails
+├── Encoder.cs    # conversion to .aio cache + thumbnails (ffmpeg)
+├── Jpeg.cs       # baseline JPEG encoder (4:2:0, optimized Huffman tables)
 ├── Player.cs     # playback thread (read file, write serial, high-res timer)
 ├── Settings.cs   # json settings, Lovingcool theme import, autostart
 ├── MainForm.cs   # the settings window
-└── Ui.cs         # custom dark controls (toggle, slider, tiles...)
+└── Ui.cs         # colors, video list, preview, slider, buttons
 ```
 
 ## 🛣️ Roadmap / ideas
@@ -229,7 +232,7 @@ PRs and issues are welcome! If you have another AIO with a screen and want to te
 Maybe! It was only tested on the Lovingcool SC70 360. See [Compatibility](#-compatibility), and if you try it, open an issue to tell me how it went.
 
 **I chose 60 fps but it says 30?**
-60 is a *max*. If your video is 30 fps there are only 30 frames per second to send.
+60 is a *max*. If your video is 30 fps there are only 30 new frames per second (each one is sent twice).
 
 **The screen shows nothing?**
 Check that your screen shows up as a COM port in Device Manager. If the official app is still installed, use the tray icon menu → *Replace LOVINGCOOL MONITOR…* (it needs admin rights because the official app runs as admin).

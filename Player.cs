@@ -8,6 +8,9 @@ public enum PlayerState { Searching, NoScreen, NoVideo, Preparing, Playing, Paus
 // no decoding here, juste read + write + wait, c'est pour ca que ca prend 0% cpu
 public sealed class Player : IDisposable
 {
+    // l'app d'origine renvoie la derniere image 60 fois par seconde meme si la video est a 30
+    const long SendTicks = TimeSpan.TicksPerSecond / 60;
+
     readonly Thread _thread;
     readonly AutoResetEvent _wake = new(false);
     volatile bool _quit;
@@ -15,6 +18,7 @@ public sealed class Player : IDisposable
     volatile int _brightness = -1;   // -1 = nothing to send
     volatile bool _paused;
     int _clipVersion;
+    bool _restarted;                 // ecran deja reboot depuis le lancement
 
     public DeviceInfo? Info { get; private set; }
     public PlayerState State { get; private set; } = PlayerState.Searching;
@@ -42,7 +46,11 @@ public sealed class Player : IDisposable
         if (start) _thread.Start(); else _quit = true;
     }
 
-    public void Play(string cacheFile, string name) { _name = name; _clip = cacheFile; Interlocked.Increment(ref _clipVersion); _wake.Set(); }
+    // pour l'apercu dans la fenetre
+    public string? Clip => _clip;
+    public string? ClipSource { get; private set; }
+
+    public void Play(string cacheFile, string name, string source) { ClipSource = source; _name = name; _clip = cacheFile; Interlocked.Increment(ref _clipVersion); _wake.Set(); }
     volatile string _name = "";
 
     // fps of the cached file
@@ -71,6 +79,17 @@ public sealed class Player : IDisposable
             try { dev = Device.Connect(portName); }
             catch (Exception e) { Set(PlayerState.Error, $"{portName} : {e.Message}"); _wake.WaitOne(3000); continue; }
 
+            // l'app d'origine reboot l'ecran une fois apres la 1ere connexion, on fait pareil
+            if (!_restarted)
+            {
+                _restarted = true;
+                try { dev.Restart(); } catch { }
+                dev.Dispose();
+                Log.Write("reboot de l'ecran (1ere connexion)");
+                _wake.WaitOne(4000);
+                continue;
+            }
+
             Info = dev.Info;
             Log.Write($"ecran connecte sur {portName} ({dev.Info.Model}, fw {dev.Info.Version})");
             Changed?.Invoke();
@@ -78,6 +97,7 @@ public sealed class Player : IDisposable
             catch (Exception e) when (!_quit)
             {
                 Log.Write("ecran perdu: " + e.Message);
+                Log.Write($"  image {_frameNo}, pire ecriture {_worstWriteMs} ms, pire trou {_worstGapMs} ms | {dev.Diag()}");
                 Set(PlayerState.Error, L.T("Connexion perdue : ", "Connection lost: ") + e.Message);
             }
             finally
@@ -103,7 +123,6 @@ public sealed class Player : IDisposable
                 else if (State != PlayerState.Preparing) Set(PlayerState.NoVideo);
                 _wake.WaitOne(1500);
                 ApplyBrightness(dev);
-                dev.DrainInput();
                 continue;
             }
 
@@ -124,21 +143,36 @@ public sealed class Player : IDisposable
             long nextKeepAlive = Environment.TickCount64 + 1500;
             var sw = System.Diagnostics.Stopwatch.StartNew();
             long due = 0;
+            long nextFrame = 0;   // quand passer a l'image suivante de la video
+            int len = 0;          // taille de l'image dans buf
             int sentSinceMeasure = 0;
             long measureStart = 0;
+            long lastWrite = Environment.TickCount64;
+            _frameNo = 0; _worstWriteMs = 0; _worstGapMs = 0;
 
             while (!_quit && !_paused && version == _clipVersion)
             {
                 // next frame, si fin du fichier on recommence (loop)
-                if (fs.Read(buf, 0, 4) < 4) { fs.Position = 8; continue; }
-                int len = BitConverter.ToInt32(buf, 0);
-                if (len <= 0 || len + 6 > buf.Length) throw new InvalidDataException(L.T("cache corrompu", "corrupted cache"));
-                fs.ReadExactly(buf, 4, len + 2);
+                // sinon on garde la meme image dans buf et on la renvoie
+                if (len == 0 || sw.Elapsed.Ticks >= nextFrame - SendTicks / 2)
+                {
+                    if (fs.Read(buf, 0, 4) < 4) { fs.Position = 8; continue; }
+                    len = BitConverter.ToInt32(buf, 0);
+                    if (len <= 0 || len + 6 > buf.Length) throw new InvalidDataException(L.T("cache corrompu", "corrupted cache"));
+                    fs.ReadExactly(buf, 4, len + 2);
+                    nextFrame += frameTicks;
+                    if (nextFrame < sw.Elapsed.Ticks) nextFrame = sw.Elapsed.Ticks; // en retard: pas de rattrapage
+                    sentSinceMeasure++;
+                }
 
+                long w0 = Environment.TickCount64;
+                if (_frameNo > 0) _worstGapMs = Math.Max(_worstGapMs, w0 - lastWrite);
                 dev.SendPacket(buf.AsSpan(0, len + 6));
+                lastWrite = Environment.TickCount64;
+                _worstWriteMs = Math.Max(_worstWriteMs, lastWrite - w0);
+                _frameNo++;
 
-                // real fps, on recalcule toutes les 2s
-                sentSinceMeasure++;
+                // real fps (images de la video, pas les renvois), on recalcule toutes les 2s
                 long el = sw.Elapsed.Ticks - measureStart;
                 if (el >= 2 * TimeSpan.TicksPerSecond)
                 {
@@ -148,12 +182,12 @@ public sealed class Player : IDisposable
                 }
 
                 long now = Environment.TickCount64;
-                if (now >= nextKeepAlive) { dev.StartLive(); dev.DrainInput(); nextKeepAlive = now + 1500; }
+                if (now >= nextKeepAlive) { dev.StartLive(); nextKeepAlive = now + 1500; }
                 ApplyBrightness(dev);
 
-                due += frameTicks;
+                due += SendTicks;
                 long late = sw.Elapsed.Ticks - due;
-                if (late > TimeSpan.TicksPerSecond) due = sw.Elapsed.Ticks; // trop de retard, reset
+                if (late > 0) due = sw.Elapsed.Ticks; // en retard: on rattrape pas, sinon rafale d'images vers l'ecran
                 else if (late < 0) timer.Wait(-late);
             }
         }
@@ -166,6 +200,7 @@ public sealed class Player : IDisposable
         else if (force && _lastBrightness >= 0) dev.SetBrightness(_lastBrightness);
     }
     int _lastBrightness = -1;
+    long _frameNo, _worstWriteMs, _worstGapMs; // debug des coupures
 
     public void Dispose()
     {

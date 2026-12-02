@@ -42,7 +42,7 @@ public sealed class App : ApplicationContext
         _openItem = new ToolStripMenuItem("", null, (_, _) => ShowWindow());
         _quitItem = new ToolStripMenuItem("", null, (_, _) => ExitThread());
         _replaceItem = new ToolStripMenuItem("", null, (_, _) => _ = OfferTakeoverAsync(auto: false));
-        var menu = new ContextMenuStrip { Renderer = new DarkMenuRenderer(), ShowImageMargin = false };
+        var menu = new ContextMenuStrip { Renderer = new MenuLook(), ShowImageMargin = false };
         menu.Items.Add(_openItem);
         menu.Items.Add(_pauseItem);
         menu.Items.Add(_replaceItem);
@@ -50,13 +50,12 @@ public sealed class App : ApplicationContext
         menu.Items.Add(_quitItem);
         // l'option apparait seulement si l'ancienne app est encore installee
         menu.Opening += (_, _) => _replaceItem.Visible = Takeover.IsInstalled;
-        menu.ForeColor = Color.White;
 
         _tray = new NotifyIcon { Icon = AppIcon, Text = "AIO Lite", ContextMenuStrip = menu, Visible = startPlayer };
         _tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) ShowWindow(); };
 
         Player = new Player(Settings.Paused, startPlayer);
-        Player.SetBrightness(100); // backlight a fond, la vraie luminosite est faite dans la video (voir Encoder)
+        Player.SetBrightness(95); // 95 comme l'app d'origine (pas 100), la vraie luminosite est faite dans la video (voir Encoder)
         Player.Changed += () => _ui.Post(_ => OnPlayerChanged(), null);
 
         SystemEvents.PowerModeChanged += OnPower;
@@ -116,7 +115,7 @@ public sealed class App : ApplicationContext
             PrepareProgress = -1;
             var name = Settings.Library.FirstOrDefault(l => string.Equals(l.Path, src, StringComparison.OrdinalIgnoreCase))?.Name
                        ?? Path.GetFileNameWithoutExtension(src);
-            Player.Play(ready, name);
+            Player.Play(ready, name, src);
             CleanCache(keep: ready);
             TrimMemory();
         }

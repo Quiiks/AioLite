@@ -5,7 +5,7 @@ static class Program
     [STAThread]
     static void Main(string[] args)
     {
-        if (args.Length >= 2 && args[0] == "--snap") { Snap(args[1], args.Length > 2 ? args[2] : null); return; }
+        if (args.Length >= 2 && args[0] == "--snap") { Snap(args[1], args.Length > 2 ? args[2] : null, args.Contains("light")); return; }
         if (args.Length == 3 && args[0] == "--encode-test") { EncodeTest(args[1], args[2]); return; }
         if (args.Length == 2 && args[0] == "--takeover-check")
         {
@@ -24,6 +24,7 @@ static class Program
         }
 
         ApplicationConfiguration.Initialize();
+        Application.SetColorMode(SystemColorMode.System); // clair ou sombre comme windows
         SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
         bool tray = args.Contains("--tray");
         var app = new App(showWindow: !tray);
@@ -58,12 +59,19 @@ static class Program
     }
 
     // debug: screenshot de la fenetre dans un png
-    static void Snap(string file, string? lang)
+    static void Snap(string file, string? lang, bool light)
     {
         ApplicationConfiguration.Initialize();
+        Application.SetColorMode(light ? SystemColorMode.Classic : SystemColorMode.System);
         SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
         var app = new App(showWindow: false, startPlayer: false);
         if (lang != null) L.Apply(lang); // juste pour la capture, on sauvegarde pas
+        // si la video en cours est deja convertie on montre l'apercu
+        if (app.Settings.Current is { } cur)
+        {
+            var clip = Encoder.CachePath(cur, new DeviceInfo(2400, 1080, 90, "", "4.0", 100), app.Settings.Fill, app.Settings.MaxFps, app.Settings.Brightness);
+            if (File.Exists(clip)) app.Player.Play(clip, "", cur);
+        }
         var f = new MainForm(app) { StartPosition = FormStartPosition.Manual, Location = new Point(-3000, 0), ShowInTaskbar = false };
         f.Show();
         var until = Environment.TickCount64 + 2500;

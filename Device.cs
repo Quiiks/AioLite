@@ -69,6 +69,7 @@ public sealed class Device : IDisposable
             d._port.DiscardInBuffer();
             d.Info = d.ReadInfo();
             d.AfterConnect();
+            d.StartReader();
             return d;
         }
         catch { d.Dispose(); throw; }
@@ -116,7 +117,41 @@ public sealed class Device : IDisposable
         var deadline = Environment.TickCount64 + 1500;
         while (Environment.TickCount64 < deadline && _port.BytesToRead == 0) Thread.Sleep(20);
         Thread.Sleep(50);
-        DrainInput();
+        if (_port.BytesToRead > 0) _port.DiscardInBuffer();
+    }
+
+    // on lit en continu comme l'app d'origine, au lieu de purger le port toutes les 1.5s
+    long _rxBytes, _rxCount;
+    readonly Queue<string> _rxLast = new();
+
+    void StartReader()
+    {
+        _port.ReadTimeout = SerialPort.InfiniteTimeout;
+        _ = Task.Run(async () =>
+        {
+            var buf = new byte[1024];
+            try
+            {
+                while (true)
+                {
+                    int n = await _stream.ReadAsync(buf);
+                    if (n <= 0) { await Task.Delay(50); continue; }
+                    lock (_rxLast)
+                    {
+                        _rxBytes += n; _rxCount++;
+                        _rxLast.Enqueue($"{DateTime.Now:HH:mm:ss.fff} {Convert.ToHexString(buf, 0, Math.Min(n, 40))}");
+                        if (_rxLast.Count > 12) _rxLast.Dequeue();
+                    }
+                }
+            }
+            catch { } // port ferme
+        });
+    }
+
+    // ce que l'ecran a repondu en dernier (pour comprendre les coupures)
+    public string Diag()
+    {
+        lock (_rxLast) return $"rx={_rxBytes} octets en {_rxCount} lectures | {string.Join(" ; ", _rxLast)}";
     }
 
     // live mode, faut le renvoyer genre toutes les 1.5s sinon l'ecran lache
@@ -125,16 +160,13 @@ public sealed class Device : IDisposable
     // brightness 0-100 (marche pas en live mode btw)
     public void SetBrightness(int value) => Command(0x03, (byte)Math.Clamp(value, 0, 100));
 
+    // reboot de l'ecran (il disparait de l'usb 1-2s puis revient)
+    public void Restart() => Command(0x01);
+
     // stop le live, l'ecran repasse sur son truc a lui
     public void Stop() => Raw(StopBytes);
 
     public void SendPacket(ReadOnlySpan<byte> packet) => _stream.Write(packet);
-
-    // l'ecran renvoie des acks, on les jette sinon le buffer se remplit
-    public void DrainInput()
-    {
-        if (_port.BytesToRead > 0) _port.DiscardInBuffer();
-    }
 
     void Command(byte cmd, params byte[] payload)
     {
