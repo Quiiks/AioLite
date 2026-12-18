@@ -50,6 +50,8 @@ public sealed class Settings
     public string? Language { get; set; } // "fr" ou "en", null = langue de windows
     public bool TakeoverAsked { get; set; }   // deja propose de virer lovingcool ?
     public bool AutoStartDone { get; set; }   // demarrage auto active au 1er lancement
+    public bool WallpaperHintSeen { get; set; }   // message d'explication Wallpaper Engine deja montre
+    public bool GridView { get; set; }   // liste des videos en grille
     public bool WantAutoStart { get; set; } = true; // ce que l'utilisateur a choisi dans les reglages
     public List<LibraryItem> Library { get; set; } = [];
 

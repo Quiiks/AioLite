@@ -21,10 +21,16 @@ sealed class MainForm : Form
     readonly Label _lBright = Lbl("", Theme.Small, true), _lFit = Lbl(L.T("Cadrage", "Framing"), Theme.Small, true), _lFps = Lbl(L.T("Images/s max", "Max fps"), Theme.Small, true);
     readonly Slider _bright = new() { AccessibleName = L.T("Luminosité", "Brightness") };
     readonly Segments _fit = new() { Items = [L.T("Ajuster", "Fit"), L.T("Remplir", "Fill")], AccessibleName = L.T("Cadrage", "Framing") };
+    // bibliotheque (ta liste) ou wallpapers Wallpaper Engine
+    readonly Segments _source = new() { Items = [L.T("Bibliothèque", "Library"), "Wallpaper Engine"], AccessibleName = L.T("Source", "Source") };
+    // liste ou grille pour la liste des videos
+    readonly Segments _view = new() { Items = [L.T("Liste", "List"), L.T("Grille", "Grid")], AccessibleName = L.T("Affichage", "View") };
     readonly Segments _fps = new() { Items = ["30", "60"], AccessibleName = L.T("Images par seconde max", "Max frames per second") };
     readonly System.Windows.Forms.Timer _usageTimer = new() { Interval = 1000 };
     TimeSpan _lastCpu; long _lastTick;
     bool _closed;
+    List<LibraryItem> _weItems = [];
+    bool _weLoaded;
 
     static Label Lbl(string t, Font f, bool dim = false) => new()
     {
@@ -48,8 +54,8 @@ sealed class MainForm : Form
         ResizeRedraw = true;
         AllowDrop = true;
 
-        _side.Controls.AddRange([_search, _add, _list, _options, _usage]);
-        Controls.AddRange([_side, _preview, _name, _status, _pause, _lBright, _bright, _lFit, _fit, _lFps, _fps]);
+        _side.Controls.AddRange([_search, _add, _source, _list, _options, _view]);
+        Controls.AddRange([_side, _preview, _name, _status, _pause, _lBright, _bright, _lFit, _fit, _lFps, _fps, _usage]);
         _usage.TextAlign = ContentAlignment.MiddleRight;
         _options.Quiet = true;
 
@@ -65,8 +71,43 @@ sealed class MainForm : Form
         _add.Click += (_, _) => AddViaDialog();
         _options.Click += (_, _) => ShowOptions();
         _search.Box.TextChanged += (_, _) => BuildLibrary();
+        _source.Selected = 0;
+        _source.Picked += () =>
+        {
+            _list.ClearThumbs();
+            _search.Box.Text = "";
+            // une seule fois: on dit ce qui est affiche avec Wallpaper Engine
+            if (_source.Selected == 1 && !_app.Settings.WallpaperHintSeen)
+            {
+                _app.Settings.WallpaperHintSeen = true;
+                _app.Settings.Save();
+                MessageBox.Show(this,
+                    L.T("Seules les vraies vidéos de Wallpaper Engine sont affichées.\n\nLes wallpapers « scène » et « web » (qui sont des scripts ou des pages) ne sont pas compatibles et n'apparaissent pas.",
+                        "Only the real video wallpapers from Wallpaper Engine are shown.\n\nScene and web wallpapers (scripts or web pages) are not supported and don't appear."),
+                    "AIO Lite", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            BuildLibrary();
+        };
+        _list.ThumbNeeded += item => _ = LoadThumbAsync(item);
+        _list.Grid = app.Settings.GridView;
+        _view.Selected = _list.Grid ? 1 : 0;
+        _view.Picked += () =>
+        {
+            _list.Grid = _view.Selected == 1;
+            _app.Settings.GridView = _list.Grid;
+            _app.Settings.Save();
+            DoLayout();
+            BuildLibrary();
+        };
 
-        _list.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left && _list.ItemAt(e.Location) >= 0) Play(_list.Picked); };
+        // on prend la vignette sous le curseur (la selection native ne connait pas la grille)
+        _list.MouseClick += (_, e) =>
+        {
+            int i = _list.ItemAt(e.Location);
+            if (e.Button != MouseButtons.Left || i < 0) return;
+            _list.SelectedIndex = i;
+            Play(_list.Picked);
+        };
         _list.MouseUp += (_, e) =>
         {
             int i = _list.ItemAt(e.Location);
@@ -125,13 +166,18 @@ sealed class MainForm : Form
         if (W == 0 || H == 0) return;
 
         // liste
-        int sw = S(288), p = S(16), foot = S(48);
+        // la grille a besoin de plus de place pour les vignettes
+        int sw = _list.Grid ? S(540) : S(288), p = S(16), foot = S(48);
         _side.SetBounds(0, 0, sw, H);
         _add.SetBounds(sw - p - S(76), p, S(76), S(32));
         _search.SetBounds(p, p, _add.Left - S(8) - p, S(32));
-        _list.SetBounds(0, S(64), sw, H - S(64) - foot);
+        _source.SetBounds(p, S(60), sw - 2 * p, S(30));
+        _list.SetBounds(0, S(100), sw, H - S(100) - foot);
         _options.SetBounds(S(8), H - foot + S(8), S(84), S(32));
-        _usage.SetBounds(sw - p - S(170), H - foot + S(8), S(170), S(32));
+        _view.SetBounds(sw - p - S(132), H - foot + S(10), S(132), S(28));
+        // compteur CPU / RAM en bas a droite de la fenetre
+        _usage.SetBounds(W - p - S(230), H - S(26), S(230), S(20));
+        _usage.TextAlign = ContentAlignment.MiddleRight;
 
         // apercu 20:9 comme l'ecran, le plus grand possible
         int m = S(32), x = sw + m;
@@ -166,20 +212,36 @@ sealed class MainForm : Form
     void BuildLibrary()
     {
         var find = _search.Box.Text.Trim();
+        bool we = _source.Selected == 1;
+        var source = we ? WeItems() : _app.Settings.Library;
         _list.BeginUpdate();
         _list.Items.Clear();
-        foreach (var item in _app.Settings.Library)
+        foreach (var item in source)
         {
             if (find != "" && !item.Name.Contains(find, StringComparison.OrdinalIgnoreCase)) continue;
             _list.Items.Add(item);
             if (PathEq(item.Path, _app.Settings.Current)) _list.SelectedItem = item;
-            if (!_list.HasThumb(item)) _ = LoadThumbAsync(item);
         }
+        _list.ResetRequests();
         _list.EndUpdate();
-        int n = _app.Settings.Library.Count;
+        int n = source.Count;
         _search.Box.PlaceholderText = L.T($"Rechercher ({n})", $"Search ({n})");
-        _list.EmptyText = find != "" ? L.T("Aucun résultat", "No results") : L.T("Glisse des vidéos ici", "Drop videos here");
+        if (find != "") _list.EmptyText = L.T("Aucun résultat", "No results");
+        else if (!we) _list.EmptyText = L.T("Glisse des vidéos ici", "Drop videos here");
+        else if (WallpaperEngine.FindFolder() == null) _list.EmptyText = L.T("Wallpaper Engine introuvable", "Wallpaper Engine not found");
+        else _list.EmptyText = L.T("Aucune vidéo trouvée", "No videos found");
         _list.Invalidate();
+    }
+
+    // wallpapers Wallpaper Engine: lus une seule fois par ouverture de la fenetre
+    List<LibraryItem> WeItems()
+    {
+        if (!_weLoaded)
+        {
+            _weLoaded = true;
+            _weItems = WallpaperEngine.Videos().Select(w => new LibraryItem { Name = w.Title, Path = w.Video, Thumb = w.Preview }).ToList();
+        }
+        return _weItems;
     }
 
     async Task LoadThumbAsync(LibraryItem item)
@@ -187,14 +249,24 @@ sealed class MainForm : Form
         if (item.Thumb == null || !File.Exists(item.Thumb))
         {
             item.Thumb = await Task.Run(() => Encoder.ThumbnailAsync(item.Path));
-            if (item.Thumb != null) _app.Settings.Save();
+            // on sauvegarde seulement si c'est dans ta liste (pas les wallpapers qu'on parcourt)
+            if (item.Thumb != null && _app.Settings.Library.Contains(item)) _app.Settings.Save();
         }
         if (item.Thumb == null || _closed) return;
         try
         {
             var bytes = await File.ReadAllBytesAsync(item.Thumb);
             if (_closed) return;
-            _list.SetThumb(item, Image.FromStream(new MemoryStream(bytes)));
+            // on reduit tout de suite a la taille de la liste (un apercu peut faire plusieurs Mo en memoire)
+            using var src = Image.FromStream(new MemoryStream(bytes));
+            var size = _list.ThumbSize;
+            var small = new Bitmap(size.Width, size.Height);
+            using (var g = Graphics.FromImage(small))
+            {
+                g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                Theme.Cover(g, src, new RectangleF(0, 0, small.Width, small.Height));
+            }
+            _list.SetThumb(item, small);
             if (PathEq(item.Path, _app.Settings.Current)) RefreshState();
         }
         catch { }
@@ -206,7 +278,7 @@ sealed class MainForm : Form
         menu.Items.Add(L.T("Afficher", "Play"), null, (_, _) => Play(item));
         menu.Items.Add(L.T("Ouvrir l'emplacement", "Open file location"), null, (_, _) =>
             Process.Start("explorer.exe", $"/select,\"{item.Path}\""));
-        menu.Items.Add(L.T("Retirer de la liste", "Remove from list"), null, (_, _) => Remove(item));
+        if (_source.Selected == 0) menu.Items.Add(L.T("Retirer de la liste", "Remove from list"), null, (_, _) => Remove(item));
         menu.Closed += (_, _) => BeginInvoke(menu.Dispose);
         menu.Show(_list, p);
     }
@@ -236,7 +308,9 @@ sealed class MainForm : Form
 
     void Play(LibraryItem? item)
     {
-        if (item == null || PathEq(item.Path, _app.Settings.Current)) return; // deja affichee
+        if (item == null) return;
+        // un wallpaper Wallpaper Engine n'entre pas dans ta bibliotheque: on le lance juste (le chemin reste celui de Wallpaper Engine)
+        if (PathEq(item.Path, _app.Settings.Current)) return; // deja affichee
         _app.SelectVideo(item.Path);
         RefreshState();
     }
@@ -322,6 +396,7 @@ sealed class MainForm : Form
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
         _closed = true;
+        _list.ClearThumbs();
         _app.StateChanged -= RefreshState;
         _usageTimer.Dispose();
         base.OnFormClosed(e);

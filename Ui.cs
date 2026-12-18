@@ -105,13 +105,18 @@ static class Theme
 }
 
 // la liste des videos a gauche. ListBox normale (clavier, molette...) mais dessinee a la main
+// 2 modes: liste (1 colonne) ou grille (vignettes plus grandes, comme wallpaper engine)
 sealed class VideoList : ListBox
 {
+    const int GridTileLogical = 240, GridGapLogical = 14, GridLabelLogical = 30, ListRowLogical = 58;
     readonly Dictionary<LibraryItem, Image> _thumbs = [];
+    readonly HashSet<LibraryItem> _asked = [];
     int _hover = -1;
-    public string? Current { get => _current; set { _current = value; Invalidate(); } }
+    bool _grid;
     string? _current;
     public string EmptyText { get; set; } = "";
+    // une vignette est demandee quand elle devient visible
+    public event Action<LibraryItem>? ThumbNeeded;
 
     public VideoList()
     {
@@ -121,42 +126,63 @@ sealed class VideoList : ListBox
         BackColor = Theme.Side;
         ForeColor = Theme.Text;
         Font = Theme.Body;
-        ItemHeight = LogicalToDeviceUnits(58);
+        ItemHeight = LogicalToDeviceUnits(ListRowLogical);
         // double buffer sinon ca clignote au survol
         SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
     }
 
-    // pas la barre de windows (elle a pas la meme couleur), on dessine la notre
-    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.Style &= ~0x00200000; return cp; } }
+    // true = grille, false = liste
+    public bool Grid
+    {
+        get => _grid;
+        set
+        {
+            if (_grid == value) return;
+            _grid = value;
+            ItemHeight = _grid ? LogicalToDeviceUnits(GridTileLogical * 9 / 16 + GridLabelLogical + GridGapLogical) : LogicalToDeviceUnits(ListRowLogical);
+            ClearThumbs();
+            if (Items.Count > 0) TopIndex = 0;
+        }
+    }
+
+    // taille des vignettes demandees (la grille en a de plus grandes)
+    public Size ThumbSize => _grid
+        ? new Size(LogicalToDeviceUnits(GridTileLogical), LogicalToDeviceUnits(GridTileLogical * 9 / 16))
+        : new Size(LogicalToDeviceUnits(104), LogicalToDeviceUnits(52));
+
+    int Cw => LogicalToDeviceUnits(GridTileLogical + GridGapLogical);
+    int Cols => _grid ? Math.Max(1, (ClientSize.Width - LogicalToDeviceUnits(GridGapLogical)) / Cw) : 1;
     int Rows => Math.Max(1, ClientSize.Height / ItemHeight);
-    int MaxTop => Math.Max(0, Items.Count - Rows);
-    bool _barDrag;
-    int _barGrab, _wheel;
+    int TotalRows => (Items.Count + Cols - 1) / Cols;
+    int MaxTop => Math.Max(0, TotalRows - Rows) * Cols;
+
+    // pas un ListBox avec sa barre de defilement windows, la notre
+    protected override CreateParams CreateParams { get { var cp = base.CreateParams; cp.Style &= ~0x00200000; return cp; } }
 
     RectangleF Bar
     {
         get
         {
             if (MaxTop == 0) return RectangleF.Empty;
-            float h = Math.Max(LogicalToDeviceUnits(30), ClientSize.Height * (float)Rows / Items.Count), w = LogicalToDeviceUnits(4);
-            return new RectangleF(ClientSize.Width - w - LogicalToDeviceUnits(4), (ClientSize.Height - h) * TopIndex / MaxTop, w, h);
+            float h = Math.Max(LogicalToDeviceUnits(30), ClientSize.Height * (float)Rows / TotalRows), w = LogicalToDeviceUnits(4);
+            float travel = ClientSize.Height - h;
+            return new RectangleF(ClientSize.Width - w - LogicalToDeviceUnits(4), travel * TopIndex / MaxTop, w, h);
         }
     }
     bool OnBar(Point p) => MaxTop > 0 && p.X >= ClientSize.Width - LogicalToDeviceUnits(12);
 
-    void ScrollTo(int top) { top = Math.Clamp(top, 0, MaxTop); if (top != TopIndex) { TopIndex = top; Invalidate(); } }
-    protected override void OnMouseWheel(MouseEventArgs e)
+    // on defile par ligne, jamais au milieu d'une ligne de grille
+    void ScrollTo(int top)
     {
-        // pas base.OnMouseWheel: sans barre windows la listbox scrolle pas toute seule
-        _wheel += e.Delta;
-        int n = _wheel / 60; // 2 lignes par cran
-        _wheel -= n * 60;
-        ScrollTo(TopIndex - n);
-        _hover = ItemAt(PointToClient(MousePosition));
-        Invalidate();
+        top = Math.Clamp(top, 0, MaxTop);
+        top -= top % Cols;
+        if (top != TopIndex) { TopIndex = top; Invalidate(); }
     }
 
-    const int WM_LBUTTONDOWN = 0x201, WM_LBUTTONDBLCLK = 0x203, WM_MOUSEWHEEL = 0x20A, WM_KEYDOWN = 0x100;
+    int _barGrab, _wheel;
+    bool _barDrag;
+
+    const int WM_LBUTTONDOWN = 0x201, WM_LBUTTONDBLCLK = 0x203, WM_KEYDOWN = 0x100;
     protected override void WndProc(ref Message m)
     {
         // clic sur la barre: ca doit pas choisir une video
@@ -166,27 +192,27 @@ sealed class VideoList : ListBox
             if (OnBar(p))
             {
                 var b = Bar;
-                if (p.Y < b.Top || p.Y > b.Bottom) ScrollTo(TopIndex + (p.Y < b.Top ? -Rows : Rows));
+                if (p.Y < b.Top || p.Y > b.Bottom) ScrollTo(TopIndex + (p.Y < b.Top ? -Rows * Cols : Rows * Cols));
                 else { _barDrag = true; _barGrab = p.Y - (int)b.Top; Capture = true; }
                 return;
             }
         }
         base.WndProc(ref m);
-        if (m.Msg == WM_KEYDOWN) Invalidate(); // les fleches scrollent
+        if (m.Msg == WM_KEYDOWN) Invalidate();
     }
-    protected override void OnMouseUp(MouseEventArgs e) { if (_barDrag) { _barDrag = false; Capture = false; return; } base.OnMouseUp(e); }
 
-    public void SetThumb(LibraryItem item, Image img)
+    protected override void OnMouseWheel(MouseEventArgs e)
     {
-        if (_thumbs.Remove(item, out var old)) old.Dispose();
-        _thumbs[item] = img;
+        // pas base.OnMouseWheel: sans barre windows la listbox scrolle pas toute seule
+        _wheel += e.Delta;
+        int n = _wheel / 120;
+        _wheel -= n * 120;
+        ScrollTo(TopIndex - n * Cols);
+        _hover = ItemAt(PointToClient(MousePosition));
         Invalidate();
     }
-    public bool HasThumb(LibraryItem item) => _thumbs.ContainsKey(item);
-    public Image? Thumb(string? path) => _thumbs.FirstOrDefault(t => string.Equals(t.Key.Path, path, StringComparison.OrdinalIgnoreCase)).Value;
 
-    public LibraryItem? Picked => SelectedItem as LibraryItem;
-    public int ItemAt(Point p) { if (OnBar(p)) return -1; int i = TopIndex + p.Y / ItemHeight; return p.Y >= 0 && i < Items.Count ? i : -1; }
+    protected override void OnMouseUp(MouseEventArgs e) { if (_barDrag) { _barDrag = false; Capture = false; return; } base.OnMouseUp(e); }
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
@@ -200,51 +226,153 @@ sealed class VideoList : ListBox
         int i = OnBar(e.Location) ? -1 : ItemAt(e.Location);
         if (i != _hover) { _hover = i; Invalidate(); }
     }
+
     protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hover = -1; Invalidate(); }
-    protected override void OnSelectedIndexChanged(EventArgs e) { base.OnSelectedIndexChanged(e); Invalidate(); }
+
+    // les fleches du clavier: on fait defiler jusqu'a la ligne choisie
+    protected override void OnSelectedIndexChanged(EventArgs e)
+    {
+        base.OnSelectedIndexChanged(e);
+        if (SelectedIndex >= 0 && Rows > 0)
+        {
+            int cols = Cols, sel = SelectedIndex / cols * cols;
+            if (sel < TopIndex) ScrollTo(sel);
+            else if (sel >= TopIndex + Rows * cols) ScrollTo(sel - (Rows - 1) * cols);
+        }
+        Invalidate();
+    }
+
     protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
     protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+
+    public string? Current { get => _current; set { _current = value; Invalidate(); } }
+
+    public LibraryItem? Picked => SelectedItem as LibraryItem;
+
+    public int ItemAt(Point p)
+    {
+        if (OnBar(p) || p.X < 0 || p.Y < 0) return -1;
+        int cols = Cols;
+        int col = _grid ? p.X / Cw : 0;
+        if (col >= cols) return -1;
+        int i = TopIndex + (p.Y / ItemHeight) * cols + col;
+        return i < Items.Count ? i : -1;
+    }
+
+    public void SetThumb(LibraryItem item, Image img)
+    {
+        if (_thumbs.Remove(item, out var old)) old.Dispose();
+        _thumbs[item] = img;
+        Trim();
+        Invalidate();
+    }
+
+    public bool HasThumb(LibraryItem item) => _thumbs.ContainsKey(item);
+
+    public Image? Thumb(string? path) => _thumbs.FirstOrDefault(t => string.Equals(t.Key.Path, path, StringComparison.OrdinalIgnoreCase)).Value;
+
+    // on garde max 60 vignettes en memoire, on vire celles qui ne sont pas a l'ecran
+    void Trim()
+    {
+        const int keep = 60;
+        if (_thumbs.Count <= keep) return;
+        int top = TopIndex, bottom = top + Rows * Cols + Cols;
+        var visible = new HashSet<LibraryItem>(Items.Cast<LibraryItem>().Skip(top).Take(bottom - top));
+        foreach (var k in _thumbs.Keys.Where(k => !visible.Contains(k)).ToList())
+        {
+            if (_thumbs.Count <= keep) break;
+            _thumbs[k].Dispose();
+            _thumbs.Remove(k);
+            _asked.Remove(k);
+        }
+    }
+
+    // on vide tout (changement de source, de mode, fermeture)
+    public void ClearThumbs()
+    {
+        foreach (var t in _thumbs.Values) t.Dispose();
+        _thumbs.Clear();
+        _asked.Clear();
+        Invalidate();
+    }
+
+    // la liste a change: on redemande les vignettes visibles
+    public void ResetRequests() => _asked.Clear();
 
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
         g.Clear(BackColor);
         if (Items.Count == 0)
+        {
             TextRenderer.DrawText(g, EmptyText, Theme.Body, new Rectangle(0, 0, ClientSize.Width, LogicalToDeviceUnits(80)), Theme.Dim, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            return;
+        }
         g.InterpolationMode = InterpolationMode.HighQualityBicubic;
         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-        for (int i = TopIndex; i < Items.Count; i++)
+        int cols = Cols, last = Math.Min(Items.Count, TopIndex + Rows * cols + cols);
+        for (int i = TopIndex; i < last; i++)
         {
-            var r = new Rectangle(0, (i - TopIndex) * ItemHeight, ClientSize.Width, ItemHeight);
-            if (r.Top >= ClientSize.Height) break;
             var item = (LibraryItem)Items[i];
-            bool playing = string.Equals(item.Path, _current, StringComparison.OrdinalIgnoreCase);
-            Color? bg = playing ? Theme.Sel : i == _hover ? Theme.Hover : null;
-            if (bg is { } c) { using var b = new SolidBrush(c); g.FillRectangle(b, r); }
-
-            int pad = LogicalToDeviceUnits(16), th = LogicalToDeviceUnits(42), tw = th * 20 / 9;
-            var img = new Rectangle(r.X + pad, r.Y + (r.Height - th) / 2, tw, th);
-            if (_thumbs.TryGetValue(item, out var t)) Theme.Cover(g, t, img);
-            else { using var b = new SolidBrush(Theme.Ctl); g.FillRectangle(b, img); }
-            if (playing)
-            {
-                // petit triangle de lecture sur la vignette
-                using var veil = new SolidBrush(Color.FromArgb(120, 0, 0, 0));
-                g.FillRectangle(veil, img);
-                float s = LogicalToDeviceUnits(6), cx = img.X + img.Width / 2f - s * .7f, cy = img.Y + img.Height / 2f;
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.FillPolygon(Brushes.White, [new PointF(cx, cy - s), new PointF(cx + s * 1.7f, cy), new PointF(cx, cy + s)]);
-                g.SmoothingMode = SmoothingMode.None;
-            }
-
-            var txt = Rectangle.FromLTRB(img.Right + LogicalToDeviceUnits(12), r.Top, r.Right - LogicalToDeviceUnits(8), r.Bottom);
-            TextRenderer.DrawText(g, item.Name, playing ? Theme.Strong : Theme.Body, txt, playing ? Theme.Text : Theme.Dim,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-            // choisie au clavier
-            if (i == SelectedIndex && Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g, Rectangle.Inflate(r, -2, -2));
+            if (!_thumbs.ContainsKey(item) && _asked.Add(item)) ThumbNeeded?.Invoke(item);
+            var cell = CellRect(i - TopIndex, cols);
+            if (cell.Top >= ClientSize.Height) break;
+            DrawItem(g, item, i, cell);
         }
         var bar = Bar;
         if (!bar.IsEmpty) Theme.FillRound(g, Theme.Line, bar, bar.Width / 2);
+    }
+
+    Rectangle CellRect(int k, int cols)
+    {
+        int row = k / cols, col = k % cols;
+        if (!_grid) return new Rectangle(0, row * ItemHeight, ClientSize.Width, ItemHeight);
+        int pad = LogicalToDeviceUnits(GridGapLogical) / 2;
+        return new Rectangle(pad + col * Cw, row * ItemHeight + pad, ThumbSize.Width, ItemHeight - 2 * pad);
+    }
+
+    void DrawItem(Graphics g, LibraryItem item, int i, Rectangle r)
+    {
+        bool playing = string.Equals(item.Path, _current, StringComparison.OrdinalIgnoreCase);
+        // fichier supprime ou deplace: on le dit au lieu d'afficher rien
+        bool missing = !File.Exists(item.Path);
+        string label = missing ? item.Name + L.T("  (introuvable)", "  (missing)") : item.Name;
+        Color? bg = playing ? Theme.Sel : i == _hover ? Theme.Hover : null;
+        Rectangle img, txt;
+
+        if (_grid)
+        {
+            // grille: vignette en haut, nom dessous
+            if (bg is { } gc) Theme.FillRound(g, gc, r, LogicalToDeviceUnits(6));
+            img = new Rectangle(r.X, r.Y, r.Width, r.Height - LogicalToDeviceUnits(GridLabelLogical));
+            txt = new Rectangle(r.X + LogicalToDeviceUnits(6), img.Bottom + LogicalToDeviceUnits(2), r.Width - LogicalToDeviceUnits(12), LogicalToDeviceUnits(GridLabelLogical - 2));
+        }
+        else
+        {
+            // liste: petite vignette a gauche, nom a droite
+            if (bg is { } lc) { using var b = new SolidBrush(lc); g.FillRectangle(b, r); }
+            int pad = LogicalToDeviceUnits(16), th = LogicalToDeviceUnits(42), tw = th * 20 / 9;
+            img = new Rectangle(r.X + pad, r.Y + (r.Height - th) / 2, tw, th);
+            txt = Rectangle.FromLTRB(img.Right + LogicalToDeviceUnits(12), r.Top, r.Right - LogicalToDeviceUnits(8), r.Bottom);
+        }
+
+        if (_thumbs.TryGetValue(item, out var t)) Theme.Cover(g, t, img);
+        else { using var b = new SolidBrush(Theme.Ctl); g.FillRectangle(b, img); }
+        if (playing)
+        {
+            // petit triangle de lecture sur la vignette
+            using var veil = new SolidBrush(Color.FromArgb(120, 0, 0, 0));
+            g.FillRectangle(veil, img);
+            float s = LogicalToDeviceUnits(6), cx = img.X + img.Width / 2f - s * .7f, cy = img.Y + img.Height / 2f;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.FillPolygon(Brushes.White, [new PointF(cx, cy - s), new PointF(cx + s * 1.7f, cy), new PointF(cx, cy + s)]);
+            g.SmoothingMode = SmoothingMode.None;
+        }
+
+        TextRenderer.DrawText(g, label, playing && !missing ? Theme.Strong : Theme.Body, txt, playing && !missing ? Theme.Text : Theme.Dim,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        // choisie au clavier
+        if (i == SelectedIndex && Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g, Rectangle.Inflate(r, -2, -2));
     }
 
     protected override void Dispose(bool disposing)

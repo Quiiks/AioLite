@@ -33,6 +33,9 @@ public sealed class App : ApplicationContext
         Settings = Settings.Load();
         L.Apply(Settings.Language);
         Settings.ImportLovingcoolThemes();
+        // les wallpapers Wallpaper Engine n'ont rien a faire dans la bibliotheque (ajoutes par erreur avant)
+        int removed = Settings.Library.RemoveAll(l => WallpaperEngine.IsWallpaperPath(l.Path));
+        if (removed > 0) Log.Write($"{removed} wallpaper(s) Wallpaper Engine retires de la bibliotheque");
         if (startPlayer && AutoStart.Enabled) AutoStart.Enabled = true; // fix si l'exe a change de dossier
         if (startPlayer) Log.Write($"start v{Application.ProductVersion} | video={Path.GetFileName(Settings.Current)} | autostart={AutoStart.Enabled} | exe={Environment.ProcessPath}");
         if (Settings.Current == null && Settings.Library.Count > 0) Settings.Current = Settings.Library[0].Path;
